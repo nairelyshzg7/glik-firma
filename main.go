@@ -1,0 +1,212 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type server struct {
+	user, password string
+	secret         []byte
+	dataDir        string
+	mu             sync.Mutex
+}
+
+func main() {
+	s := &server{user: os.Getenv("FIRMA_USUARIO"), password: os.Getenv("FIRMA_CLAVE"), secret: []byte(os.Getenv("FIRMA_JWT_SECRET")), dataDir: os.Getenv("FIRMA_DATA_DIR")}
+	if s.user == "" || s.password == "" || len(s.secret) < 32 || s.dataDir == "" {
+		log.Fatal("FIRMA_USUARIO, FIRMA_CLAVE, FIRMA_JWT_SECRET (mínimo 32 caracteres) y FIRMA_DATA_DIR son requeridos")
+	}
+	if err := os.MkdirAll(s.dataDir, 0700); err != nil {
+		log.Fatal(err)
+	}
+	addr := os.Getenv("FIRMA_LISTEN_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8093"
+	}
+	srv := &http.Server{Addr: addr, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
+	log.Printf("Servicio de firma escuchando en %s", addr)
+	log.Fatal(srv.ListenAndServe())
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { respond(w, 200, map[string]bool{"ok": true}) })
+	mux.HandleFunc("POST /sign/login", s.login)
+	mux.HandleFunc("POST /sign/validation", s.validation)
+	mux.HandleFunc("POST /sign/certificate", s.certificate)
+	return mux
+}
+func respond(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func decode(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("JSON inválido")
+	}
+	return nil
+}
+func (s *server) login(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Usuario string `json:"usuario"`
+		Clave   string `json:"clave"`
+	}
+	if decode(w, r, &input, 4096) != nil {
+		respond(w, 400, map[string]bool{"recibido": false})
+		return
+	}
+	u, eu := sha256.Sum256([]byte(input.Usuario)), sha256.Sum256([]byte(s.user))
+	p, ep := sha256.Sum256([]byte(input.Clave)), sha256.Sum256([]byte(s.password))
+	if subtle.ConstantTimeCompare(u[:], eu[:])&subtle.ConstantTimeCompare(p[:], ep[:]) != 1 {
+		respond(w, 401, map[string]bool{"recibido": false})
+		return
+	}
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload, _ := json.Marshal(map[string]any{"sub": s.user, "exp": time.Now().Add(time.Hour).Unix()})
+	unsigned := header + "." + base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, s.secret)
+	_, _ = mac.Write([]byte(unsigned))
+	respond(w, 200, map[string]any{"token": unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), "tipo": "Bearer", "expiraEn": 3600})
+}
+func (s *server) authorized(r *http.Request) bool {
+	auth := strings.Fields(r.Header.Get("Authorization"))
+	if len(auth) != 2 || !strings.EqualFold(auth[0], "Bearer") {
+		return false
+	}
+	parts := strings.Split(auth[1], ".")
+	if len(parts) != 3 {
+		return false
+	}
+	header, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil || string(header) != `{"alg":"HS256","typ":"JWT"}` {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, s.secret)
+	_, _ = mac.Write([]byte(parts[0] + "." + parts[1]))
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+		Exp int64  `json:"exp"`
+	}
+	return json.Unmarshal(payload, &claims) == nil && claims.Sub == s.user && claims.Exp > time.Now().Unix()
+}
+
+type validation struct {
+	IDUsuario       string `json:"idUsuario"`
+	FechaValidacion string `json:"fechavalidacion"`
+	IDOperador      string `json:"idOperador"`
+	Observaciones   string `json:"observaciones"`
+	TipoRechazo     string `json:"tiporechazo"`
+	Validado        *bool  `json:"validado"`
+}
+type certificate struct {
+	CertificadoGenerado string `json:"certificadoGenerado"`
+	ClaveCertificado    string `json:"claveCertificado"`
+	PublicKey           string `json:"publicKey"`
+	SerialCertificado   string `json:"serialCertificado"`
+	CedulaUsuario       string `json:"cedulaUsuario"`
+	FechaEmitido        string `json:"fechaEmitido"`
+	FechaVencimiento    string `json:"fechaVencimiento"`
+}
+
+func validDate(value string) bool {
+	if _, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return true
+	}
+	loc, err := time.LoadLocation("America/Caracas")
+	if err != nil {
+		return false
+	}
+	_, err = time.ParseInLocation("2006-01-02T15:04:05", value, loc)
+	return err == nil
+}
+func (s *server) validation(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		respond(w, 401, map[string]bool{"recibido": false})
+		return
+	}
+	var v validation
+	if decode(w, r, &v, 1<<20) != nil || strings.TrimSpace(v.IDUsuario) == "" || v.Validado == nil || !validDate(v.FechaValidacion) {
+		respond(w, 400, map[string]bool{"recibido": false})
+		return
+	}
+	s.save(w, "validaciones.jsonl", v)
+}
+func (s *server) certificate(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		respond(w, 401, map[string]bool{"recibido": false})
+		return
+	}
+	var c certificate
+	if decode(w, r, &c, 10<<20) != nil || strings.TrimSpace(c.CedulaUsuario) == "" || c.CertificadoGenerado == "" || c.ClaveCertificado == "" || c.SerialCertificado == "" || !validDate(c.FechaEmitido) || !validDate(c.FechaVencimiento) {
+		respond(w, 400, map[string]bool{"recibido": false})
+		return
+	}
+	s.save(w, "certificados.jsonl", c)
+}
+func (s *server) save(w http.ResponseWriter, name string, value any) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		respond(w, 400, map[string]bool{"recibido": false})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file, err := os.OpenFile(filepath.Join(s.dataDir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		respond(w, 500, map[string]bool{"recibido": false})
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		respond(w, 500, map[string]bool{"recibido": false})
+		return
+	}
+	offset := info.Size()
+	line := append(data, '\n')
+	written, err := file.Write(line)
+	if err == nil && written != len(line) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err != nil {
+		_ = file.Truncate(offset)
+		_ = file.Sync()
+		log.Printf("No se pudo guardar callback %s", name)
+		respond(w, 500, map[string]bool{"recibido": false})
+		return
+	}
+	respond(w, 200, map[string]bool{"recibido": true})
+}
