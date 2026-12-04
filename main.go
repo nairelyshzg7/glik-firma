@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -21,13 +24,23 @@ type server struct {
 	user, password string
 	secret         []byte
 	dataDir        string
+	ventasURL      string
+	ventasKey      string
+	ventasHTTP     *http.Client
 	mu             sync.Mutex
 }
 
 func main() {
-	s := &server{user: os.Getenv("FIRMA_USUARIO"), password: os.Getenv("FIRMA_CLAVE"), secret: []byte(os.Getenv("FIRMA_JWT_SECRET")), dataDir: os.Getenv("FIRMA_DATA_DIR")}
+	s := &server{
+		user: os.Getenv("FIRMA_USUARIO"), password: os.Getenv("FIRMA_CLAVE"), secret: []byte(os.Getenv("FIRMA_JWT_SECRET")), dataDir: os.Getenv("FIRMA_DATA_DIR"),
+		ventasURL: strings.TrimSpace(os.Getenv("FIRMA_VENTAS_URL")), ventasKey: os.Getenv("FIRMA_VENTAS_API_KEY"),
+		ventasHTTP: &http.Client{Timeout: 5 * time.Second},
+	}
 	if s.user == "" || s.password == "" || len(s.secret) < 32 || s.dataDir == "" {
 		log.Fatal("FIRMA_USUARIO, FIRMA_CLAVE, FIRMA_JWT_SECRET (mínimo 32 caracteres) y FIRMA_DATA_DIR son requeridos")
+	}
+	if s.ventasURL != "" && strings.TrimSpace(s.ventasKey) == "" {
+		log.Fatal("FIRMA_VENTAS_API_KEY es requerido cuando FIRMA_VENTAS_URL está definido")
 	}
 	if err := os.MkdirAll(s.dataDir, 0700); err != nil {
 		log.Fatal(err)
@@ -37,6 +50,7 @@ func main() {
 		addr = "127.0.0.1:8093"
 	}
 	srv := &http.Server{Addr: addr, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
+	go s.reintentarPendientes()
 	log.Printf("Servicio de firma escuchando en %s", addr)
 	log.Fatal(srv.ListenAndServe())
 }
@@ -171,26 +185,51 @@ func (s *server) certificate(w http.ResponseWriter, r *http.Request) {
 		respond(w, 400, map[string]bool{"recibido": false})
 		return
 	}
-	s.save(w, "certificados.jsonl", c)
+	if err := s.persist("certificados.jsonl", c); err != nil {
+		log.Printf("No se pudo guardar callback certificados.jsonl")
+		respond(w, 500, map[string]bool{"recibido": false})
+		return
+	}
+	if err := s.avisarVentas(c); err != nil {
+		s.encolarHuella(c)
+		log.Printf("Aviso al backend de ventas pendiente de reintento")
+	}
+	respond(w, 200, map[string]bool{"recibido": true})
 }
 func (s *server) save(w http.ResponseWriter, name string, value any) {
+	if err := s.persist(name, value); err != nil {
+		if errors.Is(err, errJSON) {
+			respond(w, 400, map[string]bool{"recibido": false})
+			return
+		}
+		log.Printf("No se pudo guardar callback %s", name)
+		respond(w, 500, map[string]bool{"recibido": false})
+		return
+	}
+	respond(w, 200, map[string]bool{"recibido": true})
+}
+
+var errJSON = errors.New("json")
+
+func (s *server) persist(name string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
-		respond(w, 400, map[string]bool{"recibido": false})
-		return
+		return errJSON
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendLocked(name, data)
+}
+
+func (s *server) appendLocked(name string, data []byte) error {
 	file, err := os.OpenFile(filepath.Join(s.dataDir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
-		respond(w, 500, map[string]bool{"recibido": false})
-		return
+		return err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		respond(w, 500, map[string]bool{"recibido": false})
-		return
+		return err
 	}
 	offset := info.Size()
 	line := append(data, '\n')
@@ -204,9 +243,127 @@ func (s *server) save(w http.ResponseWriter, name string, value any) {
 	if err != nil {
 		_ = file.Truncate(offset)
 		_ = file.Sync()
-		log.Printf("No se pudo guardar callback %s", name)
-		respond(w, 500, map[string]bool{"recibido": false})
+		return err
+	}
+	return nil
+}
+
+func canonicalDate(value string) (string, bool) {
+	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return t.UTC().Format(time.RFC3339), true
+	}
+	loc, err := time.LoadLocation("America/Caracas")
+	if err != nil {
+		return "", false
+	}
+	t, err := time.ParseInLocation("2006-01-02T15:04:05", value, loc)
+	if err != nil {
+		return "", false
+	}
+	return t.UTC().Format(time.RFC3339), true
+}
+
+func (s *server) avisarVentas(c certificate) error {
+	if strings.TrimSpace(s.ventasURL) == "" {
+		return nil
+	}
+	expira, ok := canonicalDate(c.FechaVencimiento)
+	if !ok {
+		return errors.New("fecha de vencimiento")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"cedula":           strings.TrimSpace(c.CedulaUsuario),
+		"fecha_expiracion": expira,
+		"verified":         true,
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.ventasURL, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", s.ventasKey)
+	client := s.ventasHTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("backend de ventas respondió %d", res.StatusCode)
+	}
+	return nil
+}
+
+func (s *server) encolarHuella(c certificate) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := json.Marshal(c)
+	if err != nil {
 		return
 	}
-	respond(w, 200, map[string]bool{"recibido": true})
+	_ = s.appendLocked("pendientes-ventas.jsonl", data)
+}
+
+func (s *server) reintentarPendientes() {
+	if strings.TrimSpace(s.ventasURL) == "" {
+		return
+	}
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		s.drenarPendientes()
+		<-ticker.C
+	}
+}
+
+func (s *server) drenarPendientes() {
+	s.mu.Lock()
+	path := filepath.Join(s.dataDir, "pendientes-ventas.jsonl")
+	raw, err := os.ReadFile(path)
+	s.mu.Unlock()
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var pending []certificate
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var c certificate
+		if json.Unmarshal(line, &c) == nil {
+			pending = append(pending, c)
+		}
+	}
+	var failed []certificate
+	for _, c := range pending {
+		if s.avisarVentas(c) != nil {
+			failed = append(failed, c)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(failed) == 0 {
+		_ = os.Remove(path)
+		return
+	}
+	var buf bytes.Buffer
+	for _, c := range failed {
+		data, err := json.Marshal(c)
+		if err != nil {
+			continue
+		}
+		buf.Write(data)
+		buf.WriteByte('\n')
+	}
+	_ = os.WriteFile(path, buf.Bytes(), 0600)
 }

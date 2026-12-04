@@ -15,7 +15,9 @@ go run .
 
 Por defecto el proceso escucha en `127.0.0.1:8093`. `GET /health` comprueba disponibilidad. `POST /sign/login` recibe `usuario` y `clave`, y devuelve un JWT de una hora. Los callbacks `POST /sign/validation` y `POST /sign/certificate` requieren ese JWT. Se responde `recibido: true` después de guardar y sincronizar el archivo. Las fechas sin zona se interpretan en Caracas.
 
-Los archivos `validaciones.jsonl` y `certificados.jsonl` se crean con permisos 0600. El certificado y su clave se guardan en el archivo de certificados. El backend de ventas todavía debe integrarse para consumir los avisos. Configurar nginx y el proceso del VPS corresponde al despliegue.
+Los archivos `validaciones.jsonl` y `certificados.jsonl` se crean con permisos 0600. El certificado y su clave se guardan en el archivo de certificados. Configurar nginx y el proceso del VPS corresponde al despliegue.
+
+Después de guardar un certificado, si `FIRMA_VENTAS_URL` está definido, el proceso hace `POST` a esa URL con `cedula`, `fecha_expiracion` y `verified: true`, y el header `X-API-Key`. La clave del certificado no sale en ese aviso. Si el backend no responde, el aviso queda en `pendientes-ventas.jsonl` y se reintenta. Hacia PROCERT, `recibido: true` sigue indicando que el archivo quedó guardado.
 
 ```sh
 go test ./...

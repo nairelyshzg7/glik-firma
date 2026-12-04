@@ -59,3 +59,41 @@ func TestCallbacks(t *testing.T) {
 		t.Fatal("datos incompletos aceptados")
 	}
 }
+
+func TestAvisoVentas(t *testing.T) {
+	dir := t.TempDir()
+	var got struct {
+		Cedula          string `json:"cedula"`
+		FechaExpiracion string `json:"fecha_expiracion"`
+		Verified        bool   `json:"verified"`
+		Key             string
+	}
+	ventas := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Key = r.Header.Get("X-API-Key")
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ventas.Close()
+	s := &server{
+		user: "procert", password: "pass", secret: []byte(strings.Repeat("x", 32)), dataDir: dir,
+		ventasURL: ventas.URL, ventasKey: "secreto-ventas", ventasHTTP: ventas.Client(),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/sign/login", strings.NewReader(`{"usuario":"procert","clave":"pass"}`))
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, req)
+	var auth struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &auth)
+	cert := `{"certificadoGenerado":"cert","claveCertificado":"clave","serialCertificado":"serial","cedulaUsuario":"12345678","fechaEmitido":"2026-12-02T10:00:00","fechaVencimiento":"2027-12-02T10:00:00"}`
+	req = httptest.NewRequest(http.MethodPost, "/sign/certificate", strings.NewReader(cert))
+	req.Header.Set("Authorization", "Bearer "+auth.Token)
+	w = httptest.NewRecorder()
+	s.routes().ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("certificado: %d", w.Code)
+	}
+	if got.Cedula != "12345678" || !got.Verified || got.Key != "secreto-ventas" || got.FechaExpiracion == "" {
+		t.Fatalf("aviso inesperado: %+v", got)
+	}
+}
