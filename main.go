@@ -80,26 +80,33 @@ func decode(w http.ResponseWriter, r *http.Request, dst any, limit int64) error 
 	return nil
 }
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
+	// El manual de PROCERT envía "password"; también se acepta "clave".
 	var input struct {
-		Usuario string `json:"usuario"`
-		Clave   string `json:"clave"`
+		Usuario  string `json:"usuario"`
+		Clave    string `json:"clave"`
+		Password string `json:"password"`
 	}
 	if decode(w, r, &input, 4096) != nil {
-		respond(w, 400, map[string]bool{"recibido": false})
+		respond(w, 400, false)
 		return
+	}
+	if input.Clave == "" {
+		input.Clave = input.Password
 	}
 	u, eu := sha256.Sum256([]byte(input.Usuario)), sha256.Sum256([]byte(s.user))
 	p, ep := sha256.Sum256([]byte(input.Clave)), sha256.Sum256([]byte(s.password))
 	if subtle.ConstantTimeCompare(u[:], eu[:])&subtle.ConstantTimeCompare(p[:], ep[:]) != 1 {
-		respond(w, 401, map[string]bool{"recibido": false})
+		respond(w, 401, false)
 		return
 	}
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
-	payload, _ := json.Marshal(map[string]any{"sub": s.user, "exp": time.Now().Add(time.Hour).Unix()})
+	expira := time.Now().Add(time.Hour)
+	payload, _ := json.Marshal(map[string]any{"sub": s.user, "exp": expira.Unix()})
 	unsigned := header + "." + base64.RawURLEncoding.EncodeToString(payload)
 	mac := hmac.New(sha256.New, s.secret)
 	_, _ = mac.Write([]byte(unsigned))
-	respond(w, 200, map[string]any{"token": unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), "tipo": "Bearer", "expiraEn": 3600})
+	respond(w, 200, map[string]any{"token": unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), "tipo": "Bearer", "expiraEn": 3600,
+		"expiracion": expira.UTC().Format(time.RFC3339Nano)})
 }
 func (s *server) authorized(r *http.Request) bool {
 	auth := strings.Fields(r.Header.Get("Authorization"))
@@ -134,20 +141,68 @@ func (s *server) authorized(r *http.Request) bool {
 	return json.Unmarshal(payload, &claims) == nil && claims.Sub == s.user && claims.Exp > time.Now().Unix()
 }
 
+// texto acepta texto, número, booleano o null: PROCERT no fija el tipo de
+// campos como idOperador o tiporechazo.
+type texto string
+
+func (t *texto) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	switch x := v.(type) {
+	case nil:
+		*t = ""
+	case string:
+		*t = texto(x)
+	case float64, bool:
+		*t = texto(strings.TrimSpace(string(b)))
+	default:
+		return errors.New("tipo no admitido")
+	}
+	return nil
+}
+
+// booleano acepta true/false o "true"/"false".
+type booleano bool
+
+func (v *booleano) UnmarshalJSON(b []byte) error {
+	var x any
+	if err := json.Unmarshal(b, &x); err != nil {
+		return err
+	}
+	switch y := x.(type) {
+	case bool:
+		*v = booleano(y)
+	case string:
+		switch strings.ToLower(strings.TrimSpace(y)) {
+		case "true":
+			*v = true
+		case "false":
+			*v = false
+		default:
+			return errors.New("validado inválido")
+		}
+	default:
+		return errors.New("validado inválido")
+	}
+	return nil
+}
+
 type validation struct {
-	IDUsuario       string `json:"idUsuario"`
-	FechaValidacion string `json:"fechavalidacion"`
-	IDOperador      string `json:"idOperador"`
-	Observaciones   string `json:"observaciones"`
-	TipoRechazo     string `json:"tiporechazo"`
-	Validado        *bool  `json:"validado"`
+	IDUsuario       texto     `json:"idUsuario"`
+	FechaValidacion string    `json:"fechavalidacion"`
+	IDOperador      texto     `json:"idOperador"`
+	Observaciones   texto     `json:"observaciones"`
+	TipoRechazo     texto     `json:"tiporechazo"`
+	Validado        *booleano `json:"validado"`
 }
 type certificate struct {
 	CertificadoGenerado string `json:"certificadoGenerado"`
 	ClaveCertificado    string `json:"claveCertificado"`
 	PublicKey           string `json:"publicKey"`
-	SerialCertificado   string `json:"serialCertificado"`
-	CedulaUsuario       string `json:"cedulaUsuario"`
+	SerialCertificado   texto  `json:"serialCertificado"`
+	CedulaUsuario       texto  `json:"cedulaUsuario"`
 	FechaEmitido        string `json:"fechaEmitido"`
 	FechaVencimiento    string `json:"fechaVencimiento"`
 }
@@ -165,48 +220,48 @@ func validDate(value string) bool {
 }
 func (s *server) validation(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
-		respond(w, 401, map[string]bool{"recibido": false})
+		respond(w, 401, false)
 		return
 	}
 	var v validation
-	if decode(w, r, &v, 1<<20) != nil || strings.TrimSpace(v.IDUsuario) == "" || v.Validado == nil || !validDate(v.FechaValidacion) {
-		respond(w, 400, map[string]bool{"recibido": false})
+	if decode(w, r, &v, 1<<20) != nil || strings.TrimSpace(string(v.IDUsuario)) == "" || v.Validado == nil || !validDate(v.FechaValidacion) {
+		respond(w, 400, false)
 		return
 	}
 	s.save(w, "validaciones.jsonl", v)
 }
 func (s *server) certificate(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
-		respond(w, 401, map[string]bool{"recibido": false})
+		respond(w, 401, false)
 		return
 	}
 	var c certificate
-	if decode(w, r, &c, 10<<20) != nil || strings.TrimSpace(c.CedulaUsuario) == "" || c.CertificadoGenerado == "" || c.ClaveCertificado == "" || c.SerialCertificado == "" || !validDate(c.FechaEmitido) || !validDate(c.FechaVencimiento) {
-		respond(w, 400, map[string]bool{"recibido": false})
+	if decode(w, r, &c, 10<<20) != nil || strings.TrimSpace(string(c.CedulaUsuario)) == "" || c.CertificadoGenerado == "" || c.ClaveCertificado == "" || c.SerialCertificado == "" || !validDate(c.FechaEmitido) || !validDate(c.FechaVencimiento) {
+		respond(w, 400, false)
 		return
 	}
 	if err := s.persist("certificados.jsonl", c); err != nil {
 		log.Printf("No se pudo guardar callback certificados.jsonl")
-		respond(w, 500, map[string]bool{"recibido": false})
+		respond(w, 500, false)
 		return
 	}
 	if err := s.avisarVentas(c); err != nil {
 		s.encolarHuella(c)
 		log.Printf("Aviso al backend de ventas pendiente de reintento")
 	}
-	respond(w, 200, map[string]bool{"recibido": true})
+	respond(w, 200, true)
 }
 func (s *server) save(w http.ResponseWriter, name string, value any) {
 	if err := s.persist(name, value); err != nil {
 		if errors.Is(err, errJSON) {
-			respond(w, 400, map[string]bool{"recibido": false})
+			respond(w, 400, false)
 			return
 		}
 		log.Printf("No se pudo guardar callback %s", name)
-		respond(w, 500, map[string]bool{"recibido": false})
+		respond(w, 500, false)
 		return
 	}
-	respond(w, 200, map[string]bool{"recibido": true})
+	respond(w, 200, true)
 }
 
 var errJSON = errors.New("json")
@@ -272,7 +327,7 @@ func (s *server) avisarVentas(c certificate) error {
 		return errors.New("fecha de vencimiento")
 	}
 	payload, err := json.Marshal(map[string]any{
-		"cedula":           strings.TrimSpace(c.CedulaUsuario),
+		"cedula":           strings.TrimSpace(string(c.CedulaUsuario)),
 		"fecha_expiracion": expira,
 		"verified":         true,
 	})

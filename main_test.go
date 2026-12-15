@@ -26,6 +26,10 @@ func TestCallbacks(t *testing.T) {
 	if call("/sign/login", "", `{"usuario":"procert","clave":"mal"}`).Code != 401 {
 		t.Fatal("login incorrecto aceptado")
 	}
+	// El manual de PROCERT envía "password".
+	if r := call("/sign/login", "", `{"usuario":"procert","password":"pass"}`); r.Code != 200 || !strings.Contains(r.Body.String(), `"expiracion"`) {
+		t.Fatalf("login con password: %d %s", r.Code, r.Body.String())
+	}
 	login := call("/sign/login", "", `{"usuario":"procert","clave":"pass"}`)
 	var auth struct {
 		Token string `json:"token"`
@@ -37,8 +41,19 @@ func TestCallbacks(t *testing.T) {
 	if call("/sign/validation", "", body).Code != 401 {
 		t.Fatal("callback sin token aceptado")
 	}
-	if call("/sign/validation", auth.Token, body).Code != 200 {
-		t.Fatal("validación rechazada")
+	if r := call("/sign/validation", auth.Token, body); r.Code != 200 || strings.TrimSpace(r.Body.String()) != "true" {
+		t.Fatalf("validación rechazada: %d %q", r.Code, r.Body.String())
+	}
+	if r := call("/sign/validation", "", body); strings.TrimSpace(r.Body.String()) != "false" {
+		t.Fatalf("sin token debe responder false: %q", r.Body.String())
+	}
+	// Tipos flexibles: números y texto en idOperador/tiporechazo, "false" como texto.
+	flex := `{"idUsuario":12345678,"fechavalidacion":"2026-12-02T10:00:00","validado":"false","idOperador":7,"tiporechazo":2}`
+	if r := call("/sign/validation", auth.Token, flex); r.Code != 200 {
+		t.Fatalf("validación con tipos flexibles: %d", r.Code)
+	}
+	if call("/sign/validation", auth.Token, `{"idUsuario":"1","fechavalidacion":"2026-12-02T10:00:00","validado":"quizás"}`).Code != 400 {
+		t.Fatal("validado inválido aceptado")
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "validaciones.jsonl"))
 	if err != nil || !bytes.Contains(data, []byte(`"validado":false`)) {
@@ -51,6 +66,11 @@ func TestCallbacks(t *testing.T) {
 	cert := `{"certificadoGenerado":"cert","claveCertificado":"clave","serialCertificado":"serial","cedulaUsuario":"12345678","fechaEmitido":"2026-12-02T10:00:00","fechaVencimiento":"2027-12-02T10:00:00"}`
 	if call("/sign/certificate", auth.Token, cert).Code != 200 {
 		t.Fatal("certificado rechazado")
+	}
+	// cedulaUsuario y serialCertificado pueden llegar como número.
+	certNum := `{"certificadoGenerado":"cert","claveCertificado":"clave","serialCertificado":1400,"cedulaUsuario":12345678,"fechaEmitido":"2024-11-12T15:21:24-04:00","fechaVencimiento":"2025-11-12T15:21:24-04:00"}`
+	if r := call("/sign/certificate", auth.Token, certNum); r.Code != 200 || strings.TrimSpace(r.Body.String()) != "true" {
+		t.Fatalf("certificado con números: %d %q", r.Code, r.Body.String())
 	}
 	if call("/sign/certificate", auth.Token+"x", cert).Code != 401 {
 		t.Fatal("token alterado aceptado")
