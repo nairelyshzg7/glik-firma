@@ -1,0 +1,17 @@
+# Base común. Usar siempre con un override de ambiente:
+#   docker compose -f docker-compose.yml -f docker-compose.qa.yml  --env-file .env.qa  up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env.prod up -d --build
+services:
+  firma:
+    build: .
+    restart: unless-stopped
+    # Solo loopback del host: nginx hace de proxy público.
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8093}:8093"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }

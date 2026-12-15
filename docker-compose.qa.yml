@@ -1,0 +1,10 @@
+name: firma-qa
+services:
+  firma:
+    image: firma-qa:qa
+    container_name: firma-qa
+    env_file: .env.qa
+    volumes:
+      - firma-qa-data:/data
+volumes:
+  firma-qa-data:

@@ -1,3 +1,5 @@
 .env
 data/
 firma-qa
+.env.qa
+.env.prod

@@ -1,0 +1,10 @@
+name: firma-prod
+services:
+  firma:
+    image: firma-qa:prod
+    container_name: firma-prod
+    env_file: .env.prod
+    volumes:
+      - firma-prod-data:/data
+volumes:
+  firma-prod-data:
