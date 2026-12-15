@@ -308,7 +308,8 @@ func (s *server) consultarCertificado(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c == nil {
-		respond(w, 404, certificadoConsulta{RespuestaConsulta: "404", Message: "Usuario no encontrado", CedulaUsuario: cedula})
+		// El manual define el resultado en respuestaConsulta; el 404 HTTP queda para rutas inexistentes.
+		respond(w, 200, certificadoConsulta{RespuestaConsulta: "404", Message: "Usuario no encontrado", CedulaUsuario: cedula})
 		return
 	}
 	respond(w, 200, certificadoConsulta{

@@ -211,7 +211,7 @@ func TestConsultaDeCertificadoParaFirmar(t *testing.T) {
 		t.Fatal("la consulta sin token debe rechazarse")
 	}
 	// Sin ningún certificado recibido: usuario no encontrado.
-	if r := call(auth.Token, `{"idUsuario":"21412510"}`); r.Code != 404 || !strings.Contains(r.Body.String(), `"respuestaConsulta":"404"`) {
+	if r := call(auth.Token, `{"idUsuario":"21412510"}`); r.Code != 200 || !strings.Contains(r.Body.String(), `"respuestaConsulta":"404"`) {
 		t.Fatalf("sin certificado: %d %s", r.Code, r.Body.String())
 	}
 	// Se guarda por el callback de entrega de certificado y se consulta por cédula.
@@ -228,7 +228,7 @@ func TestConsultaDeCertificadoParaFirmar(t *testing.T) {
 			t.Fatalf("consulta con %s: %d %s", id, r.Code, r.Body.String())
 		}
 	}
-	if call(auth.Token, `{"idUsuario":"99999999"}`).Code != 404 {
+	if r := call(auth.Token, `{"idUsuario":"99999999"}`); !strings.Contains(r.Body.String(), `"respuestaConsulta":"404"`) {
 		t.Fatal("otro usuario no debe encontrar el certificado")
 	}
 }
