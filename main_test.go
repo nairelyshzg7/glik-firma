@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -115,5 +116,73 @@ func TestAvisoVentas(t *testing.T) {
 	}
 	if got.Cedula != "12345678" || !got.Verified || got.Key != "secreto-ventas" || got.FechaExpiracion == "" {
 		t.Fatalf("aviso inesperado: %+v", got)
+	}
+}
+
+func TestValidacionSeReenviaAlBackendYSeReintenta(t *testing.T) {
+	dir := t.TempDir()
+	var got struct {
+		Cedula, Observaciones, TipoRechazo, FechaValidacion string
+		Validado                                            bool
+		Key                                                 string
+	}
+	var caido atomic.Bool
+	caido.Store(true)
+	ventas := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if caido.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		got.Key = r.Header.Get("X-API-Key")
+		var in map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		got.Cedula, _ = in["cedula"].(string)
+		got.Observaciones, _ = in["observaciones"].(string)
+		got.TipoRechazo, _ = in["tipo_rechazo"].(string)
+		got.FechaValidacion, _ = in["fecha_validacion"].(string)
+		got.Validado, _ = in["validado"].(bool)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ventas.Close()
+	s := &server{
+		user: "procert", password: "pass", secret: []byte(strings.Repeat("x", 32)), dataDir: dir,
+		ventasURL: ventas.URL + "/certificados", validacionURL: ventas.URL + "/validaciones",
+		ventasKey: "secreto-ventas", ventasHTTP: ventas.Client(),
+	}
+	call := func(path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, req)
+		return w
+	}
+	var auth struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(call("/sign/login", "", `{"usuario":"procert","password":"pass"}`).Body.Bytes(), &auth)
+	rechazo := `{"idUsuario":"21412510","fechavalidacion":"2026-12-15T11:13:17-04:00","idOperador":"OperadorAR","observaciones":"Faltan datos","tiporechazo":"0","validado":false}`
+
+	// Con el backend caído: PROCERT recibe true igual y el aviso queda en cola.
+	if r := call("/sign/validation", auth.Token, rechazo); r.Code != 200 || strings.TrimSpace(r.Body.String()) != "true" {
+		t.Fatalf("validación: %d %q", r.Code, r.Body.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "pendientes-validaciones.jsonl")); err != nil || !bytes.Contains(data, []byte("21412510")) {
+		t.Fatal("el aviso no quedó pendiente")
+	}
+
+	// Al volver el backend, el reintento lo entrega y vacía la cola.
+	caido.Store(false)
+	s.drenarPendientes()
+	if got.Cedula != "21412510" || got.Validado || got.Observaciones != "Faltan datos" || got.TipoRechazo != "0" ||
+		got.Key != "secreto-ventas" {
+		t.Fatalf("aviso inesperado: %+v", got)
+	}
+	if got.FechaValidacion != "2026-12-15T15:13:17Z" {
+		t.Fatalf("fecha en UTC esperada, obtuve %q", got.FechaValidacion)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pendientes-validaciones.jsonl")); err == nil {
+		t.Fatal("la cola debía quedar vacía")
 	}
 }
