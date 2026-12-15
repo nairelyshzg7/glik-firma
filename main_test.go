@@ -186,3 +186,49 @@ func TestValidacionSeReenviaAlBackendYSeReintenta(t *testing.T) {
 		t.Fatal("la cola debía quedar vacía")
 	}
 }
+
+func TestConsultaDeCertificadoParaFirmar(t *testing.T) {
+	dir := t.TempDir()
+	s := &server{user: "procert", password: "pass", secret: []byte(strings.Repeat("x", 32)), dataDir: dir, rifEmpresa: "J123456789"}
+	call := func(token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/sign/cert", strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, req)
+		return w
+	}
+	login := httptest.NewRecorder()
+	s.routes().ServeHTTP(login, httptest.NewRequest(http.MethodPost, "/sign/login", strings.NewReader(`{"usuario":"procert","password":"pass"}`)))
+	var auth struct {
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(login.Body.Bytes(), &auth) != nil || auth.Token == "" {
+		t.Fatal("login inválido")
+	}
+	if call("", `{"idUsuario":"21412510"}`).Code != 401 {
+		t.Fatal("la consulta sin token debe rechazarse")
+	}
+	// Sin ningún certificado recibido: usuario no encontrado.
+	if r := call(auth.Token, `{"idUsuario":"21412510"}`); r.Code != 404 || !strings.Contains(r.Body.String(), `"respuestaConsulta":"404"`) {
+		t.Fatalf("sin certificado: %d %s", r.Code, r.Body.String())
+	}
+	// Se guarda por el callback de entrega de certificado y se consulta por cédula.
+	cert := `{"certificadoGenerado":"CERT64","claveCertificado":"CLAVE64","serialCertificado":"1400AB","cedulaUsuario":"V-21412510","fechaEmitido":"2026-12-15T14:42:38","fechaVencimiento":"2027-12-15T14:42:38"}`
+	req := httptest.NewRequest(http.MethodPost, "/sign/certificate", strings.NewReader(cert))
+	req.Header.Set("Authorization", "Bearer "+auth.Token)
+	s.routes().ServeHTTP(httptest.NewRecorder(), req)
+	for _, id := range []string{`"21412510"`, `21412510`, `"V21412510"`} {
+		r := call(auth.Token, `{"idUsuario":`+id+`}`)
+		var out certificadoConsulta
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil || out.RespuestaConsulta != "200" ||
+			out.CertificadoGenerado != "CERT64" || out.ClaveCertificado != "CLAVE64" || out.SerialCertificado != "1400AB" ||
+			out.CedulaUsuario != "21412510" || out.RifEmpresa != "J123456789" {
+			t.Fatalf("consulta con %s: %d %s", id, r.Code, r.Body.String())
+		}
+	}
+	if call(auth.Token, `{"idUsuario":"99999999"}`).Code != 404 {
+		t.Fatal("otro usuario no debe encontrar el certificado")
+	}
+}

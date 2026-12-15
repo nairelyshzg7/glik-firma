@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -26,15 +27,17 @@ type server struct {
 	dataDir        string
 	ventasURL      string
 	validacionURL  string
-	ventasKey      string
-	ventasHTTP     *http.Client
-	mu             sync.Mutex
+	// rifEmpresa es el RIF de Glik que se informa al entregar el certificado a PROCERT.
+	rifEmpresa string
+	ventasKey  string
+	ventasHTTP *http.Client
+	mu         sync.Mutex
 }
 
 func main() {
 	s := &server{
 		user: os.Getenv("FIRMA_USUARIO"), password: os.Getenv("FIRMA_CLAVE"), secret: []byte(os.Getenv("FIRMA_JWT_SECRET")), dataDir: os.Getenv("FIRMA_DATA_DIR"),
-		ventasURL: strings.TrimSpace(os.Getenv("FIRMA_VENTAS_URL")), ventasKey: os.Getenv("FIRMA_VENTAS_API_KEY"),
+		ventasURL: strings.TrimSpace(os.Getenv("FIRMA_VENTAS_URL")), ventasKey: os.Getenv("FIRMA_VENTAS_API_KEY"), rifEmpresa: strings.TrimSpace(os.Getenv("FIRMA_RIF_EMPRESA")),
 		ventasHTTP: &http.Client{Timeout: 5 * time.Second},
 	}
 	if s.user == "" || s.password == "" || len(s.secret) < 32 || s.dataDir == "" {
@@ -67,6 +70,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /sign/login", s.login)
 	mux.HandleFunc("POST /sign/validation", s.validation)
 	mux.HandleFunc("POST /sign/certificate", s.certificate)
+	mux.HandleFunc("POST /sign/cert", s.consultarCertificado)
 	return mux
 }
 func respond(w http.ResponseWriter, status int, value any) {
@@ -270,6 +274,83 @@ func (s *server) certificate(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Aviso al backend de ventas pendiente de reintento")
 	}
 	respond(w, 200, true)
+}
+
+// certificadoConsulta es la respuesta de /sign/cert (API de respuesta, ed. 3, sección 9).
+type certificadoConsulta struct {
+	RespuestaConsulta   string `json:"respuestaConsulta"`
+	Message             string `json:"message"`
+	RifEmpresa          string `json:"rifEmpresa"`
+	CedulaUsuario       string `json:"cedulaUsuario"`
+	CertificadoGenerado string `json:"certificadoGenerado"`
+	ClaveCertificado    string `json:"claveCertificado"`
+	SerialCertificado   string `json:"serialCertificado"`
+}
+
+// consultarCertificado entrega a PROCERT el certificado del usuario para firmar.
+func (s *server) consultarCertificado(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		respond(w, 401, false)
+		return
+	}
+	var in struct {
+		IDUsuario texto `json:"idUsuario"`
+	}
+	if decode(w, r, &in, 1<<20) != nil || soloDigitos(string(in.IDUsuario)) == "" {
+		respond(w, 400, certificadoConsulta{RespuestaConsulta: "500", Message: "idUsuario requerido"})
+		return
+	}
+	cedula := soloDigitos(string(in.IDUsuario))
+	c, err := s.certificadoDe(cedula)
+	if err != nil {
+		log.Printf("No se pudo leer certificados.jsonl")
+		respond(w, 500, certificadoConsulta{RespuestaConsulta: "500", Message: "Error interno"})
+		return
+	}
+	if c == nil {
+		respond(w, 404, certificadoConsulta{RespuestaConsulta: "404", Message: "Usuario no encontrado", CedulaUsuario: cedula})
+		return
+	}
+	respond(w, 200, certificadoConsulta{
+		RespuestaConsulta: "200", RifEmpresa: s.rifEmpresa, CedulaUsuario: cedula,
+		CertificadoGenerado: c.CertificadoGenerado, ClaveCertificado: c.ClaveCertificado,
+		SerialCertificado: string(c.SerialCertificado),
+	})
+}
+
+// certificadoDe devuelve el último certificado recibido para la cédula (solo dígitos).
+func (s *server) certificadoDe(cedula string) (*certificate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.Open(filepath.Join(s.dataDir, "certificados.jsonl"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var ultimo *certificate
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
+	for sc.Scan() {
+		var c certificate
+		if json.Unmarshal(sc.Bytes(), &c) == nil && soloDigitos(string(c.CedulaUsuario)) == cedula {
+			cc := c
+			ultimo = &cc
+		}
+	}
+	return ultimo, sc.Err()
+}
+
+func soloDigitos(v string) string {
+	var b strings.Builder
+	for _, r := range v {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 var errJSON = errors.New("json")
