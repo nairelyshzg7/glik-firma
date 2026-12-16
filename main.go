@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -15,9 +14,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -27,18 +24,22 @@ type server struct {
 	dataDir        string
 	ventasURL      string
 	validacionURL  string
+	consultaURL    string
 	// rifEmpresa es el RIF de Glik que se informa al entregar el certificado a PROCERT.
 	rifEmpresa string
 	ventasKey  string
 	ventasHTTP *http.Client
-	mu         sync.Mutex
+	// hayPendientes despierta al envío cuando entra algo en la cola.
+	hayPendientes chan struct{}
 }
 
 func main() {
 	s := &server{
 		user: os.Getenv("FIRMA_USUARIO"), password: os.Getenv("FIRMA_CLAVE"), secret: []byte(os.Getenv("FIRMA_JWT_SECRET")), dataDir: os.Getenv("FIRMA_DATA_DIR"),
 		ventasURL: strings.TrimSpace(os.Getenv("FIRMA_VENTAS_URL")), ventasKey: os.Getenv("FIRMA_VENTAS_API_KEY"), rifEmpresa: strings.TrimSpace(os.Getenv("FIRMA_RIF_EMPRESA")),
-		ventasHTTP: &http.Client{Timeout: 5 * time.Second},
+		// Guardar el certificado incluye subirlo al bucket.
+		ventasHTTP:    &http.Client{Timeout: 20 * time.Second},
+		hayPendientes: make(chan struct{}, 1),
 	}
 	if s.user == "" || s.password == "" || len(s.secret) < 32 || s.dataDir == "" {
 		log.Fatal("FIRMA_USUARIO, FIRMA_CLAVE, FIRMA_JWT_SECRET (mínimo 32 caracteres) y FIRMA_DATA_DIR son requeridos")
@@ -48,18 +49,26 @@ func main() {
 	if s.validacionURL == "" && strings.HasSuffix(s.ventasURL, "/certificados") {
 		s.validacionURL = strings.TrimSuffix(s.ventasURL, "/certificados") + "/validaciones"
 	}
-	if s.ventasURL != "" && strings.TrimSpace(s.ventasKey) == "" {
-		log.Fatal("FIRMA_VENTAS_API_KEY es requerido cuando FIRMA_VENTAS_URL está definido")
+	s.consultaURL = strings.TrimSpace(os.Getenv("FIRMA_VENTAS_CONSULTA_URL"))
+	if s.consultaURL == "" && s.ventasURL != "" {
+		s.consultaURL = strings.TrimSuffix(s.ventasURL, "/") + "/consulta"
 	}
-	if err := os.MkdirAll(s.dataDir, 0700); err != nil {
-		log.Fatal(err)
+	// Los datos de PROCERT viven en la base del backend; en disco solo esperan lo pendiente.
+	if s.ventasURL == "" || s.validacionURL == "" || strings.TrimSpace(s.ventasKey) == "" {
+		log.Fatal("FIRMA_VENTAS_URL (terminada en /certificados) y FIRMA_VENTAS_API_KEY son requeridos")
 	}
+	if len(os.Args) > 1 && os.Args[1] == "migrar" {
+		if err := s.migrar(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	go s.reintentarPendientes()
 	addr := os.Getenv("FIRMA_LISTEN_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8093"
 	}
 	srv := &http.Server{Addr: addr, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
-	go s.reintentarPendientes()
 	log.Printf("Servicio de firma escuchando en %s", addr)
 	log.Fatal(srv.ListenAndServe())
 }
@@ -234,25 +243,11 @@ func (s *server) validation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var v validation
-	if decode(w, r, &v, 1<<20) != nil || strings.TrimSpace(string(v.IDUsuario)) == "" || v.Validado == nil || !validDate(v.FechaValidacion) {
+	if decode(w, r, &v, 1<<20) != nil || strings.TrimSpace(string(v.IDUsuario)) == "" || v.Validado == nil || !validDate(v.FechaValidacion) || soloDigitos(string(v.IDUsuario)) == "" {
 		respond(w, 400, false)
 		return
 	}
-	if err := s.persist("validaciones.jsonl", v); err != nil {
-		if errors.Is(err, errJSON) {
-			respond(w, 400, false)
-			return
-		}
-		log.Printf("No se pudo guardar callback validaciones.jsonl")
-		respond(w, 500, false)
-		return
-	}
-	// El backend de ventas necesita saber si hubo rechazo para pedir la corrección.
-	if err := s.avisarValidacion(v); err != nil {
-		s.encolar("pendientes-validaciones.jsonl", v)
-		log.Printf("Aviso de validación al backend de ventas pendiente de reintento")
-	}
-	respond(w, 200, true)
+	s.recibir(w, tipoValidacion, v)
 }
 func (s *server) certificate(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
@@ -260,20 +255,23 @@ func (s *server) certificate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var c certificate
-	if decode(w, r, &c, 10<<20) != nil || strings.TrimSpace(string(c.CedulaUsuario)) == "" || c.CertificadoGenerado == "" || c.ClaveCertificado == "" || c.SerialCertificado == "" || !validDate(c.FechaEmitido) || !validDate(c.FechaVencimiento) {
+	if decode(w, r, &c, 10<<20) != nil || strings.TrimSpace(string(c.CedulaUsuario)) == "" || c.CertificadoGenerado == "" || c.ClaveCertificado == "" || c.SerialCertificado == "" || !validDate(c.FechaEmitido) || !validDate(c.FechaVencimiento) || soloDigitos(string(c.CedulaUsuario)) == "" || !esBase64(c.CertificadoGenerado) {
 		respond(w, 400, false)
 		return
 	}
-	if err := s.persist("certificados.jsonl", c); err != nil {
-		log.Printf("No se pudo guardar callback certificados.jsonl")
+	s.recibir(w, tipoCertificado, c)
+}
+
+// recibir guarda la entrega en la cola y responde sin esperar al backend. PROCERT
+// recibe true cuando ya está escrita en disco.
+func (s *server) recibir(w http.ResponseWriter, tipo string, v any) {
+	if _, err := s.encolar(tipo, v); err != nil {
+		log.Printf("No se pudo guardar la entrega de PROCERT: %v", err)
 		respond(w, 500, false)
 		return
 	}
-	if err := s.avisarVentas(c); err != nil {
-		s.encolarHuella(c)
-		log.Printf("Aviso al backend de ventas pendiente de reintento")
-	}
 	respond(w, 200, true)
+	s.avisarCola()
 }
 
 // certificadoConsulta es la respuesta de /sign/cert (API de respuesta, ed. 3, sección 9).
@@ -301,9 +299,13 @@ func (s *server) consultarCertificado(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cedula := soloDigitos(string(in.IDUsuario))
-	c, err := s.certificadoDe(cedula)
+	// Lo pendiente de enviar es más nuevo que lo que tiene la base.
+	c, err := s.certificadoPendiente(cedula), error(nil)
+	if c == nil {
+		c, err = s.certificadoDe(cedula)
+	}
 	if err != nil {
-		log.Printf("No se pudo leer certificados.jsonl")
+		log.Printf("No se pudo consultar el certificado en el backend: %v", err)
 		respond(w, 500, certificadoConsulta{RespuestaConsulta: "500", Message: "Error interno"})
 		return
 	}
@@ -319,29 +321,38 @@ func (s *server) consultarCertificado(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// certificadoDe devuelve el último certificado recibido para la cédula (solo dígitos).
+// certificadoDe pide al backend el último certificado de la cédula (solo
+// dígitos). Devuelve (nil, nil) si no hay ninguno.
 func (s *server) certificadoDe(cedula string) (*certificate, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := os.Open(filepath.Join(s.dataDir, "certificados.jsonl"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	var out struct {
+		Error string `json:"error"`
+		Data  struct {
+			CertificadoGenerado string `json:"certificado_generado"`
+			ClaveCertificado    string `json:"clave_certificado"`
+			SerialCertificado   string `json:"serial_certificado"`
+		} `json:"data"`
 	}
+	status, err := s.llamarVentas(s.consultaURL, map[string]any{"cedula": cedula}, &out)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	var ultimo *certificate
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
-	for sc.Scan() {
-		var c certificate
-		if json.Unmarshal(sc.Bytes(), &c) == nil && soloDigitos(string(c.CedulaUsuario)) == cedula {
-			cc := c
-			ultimo = &cc
-		}
+	// Un 404 de ruta inexistente no significa que el usuario no tenga certificado.
+	if status == http.StatusNotFound && out.Error == "ERR_CERTIFICADO_NO_ENCONTRADO" {
+		return nil, nil
 	}
-	return ultimo, sc.Err()
+	if status != http.StatusOK || out.Data.CertificadoGenerado == "" {
+		return nil, fmt.Errorf("backend de ventas respondió %d", status)
+	}
+	return &certificate{
+		CertificadoGenerado: out.Data.CertificadoGenerado, ClaveCertificado: out.Data.ClaveCertificado,
+		SerialCertificado: texto(out.Data.SerialCertificado),
+	}, nil
+}
+
+// esBase64 admite saltos de línea y espacios, igual que el backend.
+func esBase64(v string) bool {
+	b, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(v), ""))
+	return err == nil && len(b) > 0
 }
 
 func soloDigitos(v string) string {
@@ -352,45 +363,6 @@ func soloDigitos(v string) string {
 		}
 	}
 	return b.String()
-}
-
-var errJSON = errors.New("json")
-
-func (s *server) persist(name string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return errJSON
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.appendLocked(name, data)
-}
-
-func (s *server) appendLocked(name string, data []byte) error {
-	file, err := os.OpenFile(filepath.Join(s.dataDir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	offset := info.Size()
-	line := append(data, '\n')
-	written, err := file.Write(line)
-	if err == nil && written != len(line) {
-		err = io.ErrShortWrite
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if err != nil {
-		_ = file.Truncate(offset)
-		_ = file.Sync()
-		return err
-	}
-	return nil
 }
 
 func canonicalDate(value string) (string, bool) {
@@ -408,45 +380,88 @@ func canonicalDate(value string) (string, bool) {
 	return t.UTC().Format(time.RFC3339), true
 }
 
+// avisarVentas entrega al backend el certificado completo para que lo guarde.
 func (s *server) avisarVentas(c certificate) error {
 	expira, ok := canonicalDate(c.FechaVencimiento)
 	if !ok {
 		return errors.New("fecha de vencimiento")
 	}
-	return s.postVentas(s.ventasURL, map[string]any{
-		"cedula":           strings.TrimSpace(string(c.CedulaUsuario)),
-		"fecha_expiracion": expira,
-		"verified":         true,
-	})
+	var out struct {
+		Data struct {
+			CertificadoGuardado bool `json:"certificado_guardado"`
+		} `json:"data"`
+	}
+	status, err := s.llamarVentas(s.ventasURL, map[string]any{
+		"cedula":               strings.TrimSpace(string(c.CedulaUsuario)),
+		"fecha_expiracion":     expira,
+		"verified":             true,
+		"certificado_generado": c.CertificadoGenerado,
+		"clave_certificado":    c.ClaveCertificado,
+		"public_key":           c.PublicKey,
+		"serial_certificado":   string(c.SerialCertificado),
+		"fecha_emitido":        c.FechaEmitido,
+		"fecha_vencimiento":    c.FechaVencimiento,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	if err := rechazo(status); err != nil {
+		return err
+	}
+	// Un backend anterior respondería 200 sin guardar el certificado.
+	if status != http.StatusOK || !out.Data.CertificadoGuardado {
+		return fmt.Errorf("backend de ventas respondió %d sin confirmar el guardado", status)
+	}
+	return nil
 }
 
-// avisarValidacion reenvía al backend de ventas la decisión de PROCERT.
-func (s *server) avisarValidacion(v validation) error {
+// avisarValidacion entrega al backend la decisión de PROCERT. historico marca
+// una carga de datos viejos.
+func (s *server) avisarValidacion(v validation, historico bool) error {
 	fecha, _ := canonicalDate(v.FechaValidacion)
-	return s.postVentas(s.validacionURL, map[string]any{
+	status, err := s.llamarVentas(s.validacionURL, map[string]any{
 		"cedula":           strings.TrimSpace(string(v.IDUsuario)),
 		"validado":         bool(*v.Validado),
 		"observaciones":    string(v.Observaciones),
 		"tipo_rechazo":     string(v.TipoRechazo),
 		"id_operador":      string(v.IDOperador),
 		"fecha_validacion": fecha,
-	})
+		"historico":        historico,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	if err := rechazo(status); err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("backend de ventas respondió %d", status)
+	}
+	return nil
 }
 
-// postVentas hace POST al backend de ventas; sin URL configurada no hace nada.
-func (s *server) postVentas(url string, payload any) error {
+func rechazo(status int) error {
+	if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+		return fmt.Errorf("%w (%d)", errRechazo, status)
+	}
+	return nil
+}
+
+// llamarVentas hace POST al backend de ventas y, si out no es nil, decodifica
+// la respuesta.
+func (s *server) llamarVentas(url string, payload, out any) (int, error) {
 	if strings.TrimSpace(url) == "" {
-		return nil
+		return 0, errors.New("backend de ventas no configurado")
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", s.ventasKey)
@@ -456,79 +471,13 @@ func (s *server) postVentas(url string, payload any) error {
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("backend de ventas respondió %d", res.StatusCode)
-	}
-	return nil
-}
-
-func (s *server) encolarHuella(c certificate) { s.encolar("pendientes-ventas.jsonl", c) }
-
-func (s *server) encolar(name string, v any) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
-	_ = s.appendLocked(name, data)
-}
-
-func (s *server) reintentarPendientes() {
-	if strings.TrimSpace(s.ventasURL) == "" {
-		return
-	}
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for {
-		s.drenarPendientes()
-		<-ticker.C
-	}
-}
-
-func (s *server) drenarPendientes() {
-	drenar(s, "pendientes-ventas.jsonl", s.avisarVentas)
-	drenar(s, "pendientes-validaciones.jsonl", s.avisarValidacion)
-}
-
-// drenar reintenta los avisos pendientes de un archivo y deja solo los que siguen fallando.
-func drenar[T any](s *server, name string, enviar func(T) error) {
-	s.mu.Lock()
-	path := filepath.Join(s.dataDir, name)
-	raw, err := os.ReadFile(path)
-	s.mu.Unlock()
-	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return
-	}
-	var failed []T
-	for _, line := range bytes.Split(raw, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var item T
-		if json.Unmarshal(line, &item) == nil && enviar(item) != nil {
-			failed = append(failed, item)
+	if out != nil {
+		if err := json.NewDecoder(io.LimitReader(res.Body, 20<<20)).Decode(out); err != nil {
+			return res.StatusCode, fmt.Errorf("respuesta ilegible del backend (%d)", res.StatusCode)
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(failed) == 0 {
-		_ = os.Remove(path)
-		return
-	}
-	var buf bytes.Buffer
-	for _, item := range failed {
-		data, err := json.Marshal(item)
-		if err != nil {
-			continue
-		}
-		buf.Write(data)
-		buf.WriteByte('\n')
-	}
-	_ = os.WriteFile(path, buf.Bytes(), 0600)
+	return res.StatusCode, nil
 }

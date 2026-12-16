@@ -17,9 +17,15 @@ Por defecto el proceso escucha en `127.0.0.1:8093`. `GET /health` comprueba disp
 
 `POST /sign/cert` (mismo JWT) es la consulta de PROCERT para firmar: recibe `{"idUsuario": "<cédula>"}` y devuelve `respuestaConsulta` (`200` o `404`), `rifEmpresa` (`FIRMA_RIF_EMPRESA`), `cedulaUsuario`, `certificadoGenerado`, `claveCertificado` y `serialCertificado` del último certificado recibido en `/sign/certificate` para esa cédula.
 
-Los archivos `validaciones.jsonl` y `certificados.jsonl` se crean con permisos 0600. El certificado y su clave se guardan en el archivo de certificados. Configurar nginx y el proceso del VPS corresponde al despliegue.
+Los datos de PROCERT viven en la base del backend de ventas, así que `FIRMA_VENTAS_URL` (terminada en `/certificados`) y `FIRMA_VENTAS_API_KEY` son obligatorias. Todas las llamadas son `POST` con el header `X-API-Key`:
 
-Después de guardar un certificado, si `FIRMA_VENTAS_URL` está definido, el proceso hace `POST` a esa URL con `cedula`, `fecha_expiracion` y `verified: true`, y el header `X-API-Key`. La clave del certificado no sale en ese aviso. Si el backend no responde, el aviso queda en `pendientes-ventas.jsonl` y se reintenta. Hacia PROCERT, `true` sigue indicando que el archivo quedó guardado.
+- `/sign/certificate` envía el certificado completo a `FIRMA_VENTAS_URL`.
+- `/sign/validation` envía la decisión a `FIRMA_VENTAS_VALIDACIONES_URL` (por defecto `.../validaciones`).
+- `/sign/cert` consulta `FIRMA_VENTAS_CONSULTA_URL` (por defecto `.../certificados/consulta`).
+
+Cada entrega se escribe en `FIRMA_DATA_DIR/pendientes`, cifrada (AES-GCM, llave derivada de `FIRMA_JWT_SECRET`) y con permisos 0600. PROCERT recibe `true` en cuanto está escrita, sin esperar al backend. El envío va aparte, se reintenta cada 30 segundos y el archivo se borra cuando el backend confirma. Si el backend rechaza los datos (400 o 422) el archivo queda como `.rechazado` para revisarlo. No cambiar `FIRMA_JWT_SECRET` con pendientes en disco.
+
+`firma-qa migrar` sube al backend los `certificados.jsonl` y `validaciones.jsonl` que dejó la versión anterior en `FIRMA_DATA_DIR`. No borra los archivos. Configurar nginx y el proceso del VPS corresponde al despliegue.
 
 ```sh
 go test ./...
